@@ -124,6 +124,18 @@ mkdir -p ~/.config/pipewire/pipewire.conf.d
 printf 'context.properties = {\n    default.clock.allowed-rates = [ 44100 48000 ]\n}\n' > ~/.config/pipewire/pipewire.conf.d/10-rates.conf
 systemctl --user restart pipewire pipewire-pulse wireplumber
 ```
+How big the change is: Spotify's desktop app hands PipeWire 32-bit float at 44.1 kHz. In a
+test with a tone, the detour through 48 kHz changed the recording by about -150 dBFS, some
+144 dB below the music: far below what anyone can hear, but not bit for bit. It matters if
+you want exact copies, for example of Spotify's lossless streams. (A single tone doesn't show
+small level changes near the top of the range, around 20-22 kHz, where conversion filters do
+the most; the setting above avoids those too.)
+
+Each output picks its own rate when it starts playing, and keeps it while it plays. So
+Spotify keeps 44.1 kHz on an output of its own, such as the Xonar's S/PDIF with `--reroute`,
+even while other apps play at 48 kHz on another output. If it shares an output with
+something that already plays at 48 kHz, it is converted after all. Changing an output's rate
+interrupts it for a moment: a receiver on an S/PDIF output may mute briefly while it locks on.
 
 ### Spotify settings for clean recordings
 
