@@ -1,0 +1,16 @@
+[project]
+name = "spotify-capture"
+version = "0.1.0"
+description = "Record songs from the Spotify desktop app on Linux as tagged FLAC files (MPRIS + PipeWire)"
+requires-python = ">=3.12,<3.13"
+dependencies = ["dbus-next"]
+
+[project.scripts]
+spotify-capture = "spotify_capture.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["spotify_capture"]

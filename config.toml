@@ -1,0 +1,8 @@
+# Settings for spotify-capture (capture.py). They are read when it starts.
+
+# Where finished songs are saved, as FLAC files with their tags and the album cover.
+# "~" is your home folder; a path that doesn't start with / or ~ is inside this
+# project folder. The folder is created if it doesn't exist. Examples:
+#   output_dir = "~/Music/Spotify"
+#   output_dir = "/media/usb/Spotify"
+output_dir = "captures"

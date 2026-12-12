@@ -1,0 +1,39 @@
+# Runs the unit tests and ruff on every push to master and on pull requests.
+# The FLAC tests use the ffmpeg in bin/; nothing here needs Spotify or PipeWire.
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Credentials stay out of the repository
+        run: |
+          if git ls-files --error-unmatch credentials.toml > /dev/null 2>&1; then
+            echo "::error file=credentials.toml::credentials.toml is committed, but it must stay private. Run: git rm --cached credentials.toml"
+            exit 1
+          fi
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Unit tests
+        run: uv run python -m unittest -v
+
+      - name: Lint
+        run: uvx ruff@0.17.7 check .

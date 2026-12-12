@@ -1,0 +1,10 @@
+.venv
+.idea
+captures/*.wav
+captures/*.wav.part*
+captures/*.wav.join
+captures/*.flac
+captures/*.job
+captures/.*
+credentials.toml
+__pycache__/
