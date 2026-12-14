@@ -11,7 +11,8 @@ recorded to the end (see keep_when_stopped).
 A song's recorder is started as soon as the song plays, even before Spotify's stream is there:
 pw-record waits for the stream and is connected the moment it appears, so nothing of the song's
 start is lost. Until the stream is there, it is looked for every STREAM_CHECK seconds, so that
---reroute moves it to the chosen output at once.
+--reroute moves it to the chosen output at once. The log says when a stream it waited for is
+there, and if it still isn't there after WAIT_FAST seconds.
 
 Everything runs in one thread on purpose: pw-record is started with a pre-exec hook, which is
 only safe without threads. The PipeWire tools are quick and all have timeouts.
@@ -70,7 +71,7 @@ class Session:
         self.flacs = flacs
         self.song: Recording | None = None
         self.trouble = ""                  # the last D-Bus error, reported only once
-        self.waiting: float | None = None  # since when Spotify's stream has been missing
+        self.stream = StreamWait()         # while the song's recorder waits for Spotify's stream
         self.rate: int | None = DEFAULT_RATE  # the sample rate of Spotify's stream, as it last said
         self.volume = VolumePin(enabled=config.force_volume)
         self.routing = Routing(reroute_to)
@@ -92,17 +93,19 @@ class Session:
             self._close(cancelled=stop.is_set())
 
     async def _wait(self, wake: asyncio.Event, seconds: float) -> None:
-        """Sleep until the next poll, but not past a change in Spotify. While the song's stream is
-        awaited, look for it every STREAM_CHECK seconds meanwhile (without asking Spotify)."""
+        """Sleep until the next poll, but not past a change in Spotify. While the song's recorder
+        waits for its stream, look for it every STREAM_CHECK seconds meanwhile (without asking
+        Spotify). Not while it is paused: that would start the recorder again."""
         end = time.monotonic() + seconds
-        while self.song and self.waiting is not None and time.monotonic() - self.waiting < WAIT_FAST:
+        song = self.song
+        while song and song.recording and self.stream.look_often():
             left = end - time.monotonic()
             if left <= 0 or wake.is_set():
                 return
             await nap(wake, min(STREAM_CHECK, left))
             if not wake.is_set():
                 try:
-                    self._keep_recording(self.song)
+                    self._keep_recording(song)
                 except Exception as e:  # noqa: BLE001 - as in _step: the recording must go on
                     log.error("Error (%s: %s); retrying...", type(e).__name__, e)
         await nap(wake, end - time.monotonic())
@@ -131,6 +134,8 @@ class Session:
         # gone. One paused in its first second was left as it is: it waits for the rest.
         ended = song if song and song.parts and (over or not (playing or song.held)) else None
         delay = POLL
+        if not playing:
+            self.stream.reset()  # no recorder runs now, so none waits for Spotify's stream
         try:
             if playing:
                 delay = self._keep_recording(self._follow(track))
@@ -147,7 +152,7 @@ class Session:
             if song and song.file and not song.parts:
                 self.flacs.add(song)  # it was paused, and now another song plays: it is over
             song = self.song = Recording(track, self.config.captures_dir, self.config.target)
-            self.waiting = None
+            self.stream.reset()
             log.info("Now playing: %s", track.label)
         elif track.file_name != song.name and (not song.complete or time.monotonic() - song.since < RENAME_WINDOW):
             song.rename(track)
@@ -158,7 +163,7 @@ class Session:
 
     def _keep_recording(self, song: Recording) -> float:
         """Make sure pw-record runs while the song plays; keep volume and routing in place."""
-        if song.recording and self.waiting is None and not (self.volume.enabled or self.routing.enabled):
+        if song.recording and not self.stream.waiting and not (self.volume.enabled or self.routing.enabled):
             return POLL
         node = self._find_stream()
         started = not song.recording
@@ -168,14 +173,11 @@ class Session:
             # Right away, even if Spotify's stream isn't there yet: pw-record waits for it.
             song.start(node.rate if node else self.rate)
         if node is None:
-            if self.waiting is None:
-                self.waiting = time.monotonic()
-                if started:
-                    log.info("Spotify stream node not active yet, waiting...")
+            self.stream.missing(recorder_started=started)
             return POLL
-        if started or self.waiting is not None:
+        if started or self.stream.waiting:
             self._check_slider(node)
-        self.waiting = None
+        self.stream.found()
         self.volume.pin(node)
         return POLL
 
@@ -244,6 +246,46 @@ class Session:
                 self.routing.restore(node)
         self.player.disconnect()
         self.flacs.wait()
+
+
+class StreamWait:
+    """A song's recorder waiting for Spotify's stream: since when, and what the log said about
+    it. A wait the log mentions, it also reports the end of."""
+
+    def __init__(self) -> None:
+        self.since: float | None = None  # since when the stream has been missing (None: it is there)
+        self.said = ""                   # what the log said about it: "", "waiting" or "still waiting"
+
+    @property
+    def waiting(self) -> bool:
+        return self.since is not None
+
+    def look_often(self) -> bool:
+        """Whether to look for the stream every STREAM_CHECK seconds: for WAIT_FAST seconds."""
+        return self.since is not None and time.monotonic() - self.since < WAIT_FAST
+
+    def missing(self, *, recorder_started: bool) -> None:
+        """Spotify's stream isn't there (yet); pw-record waits for it."""
+        now = time.monotonic()
+        if self.since is None:
+            self.since, self.said = now, ""
+        if recorder_started and not self.said:
+            log.info("Spotify stream node not active yet, waiting...")
+            self.said = "waiting"
+        elif self.said == "waiting" and now - self.since >= WAIT_FAST:
+            log.warning("Spotify stream node still not active after %.0f s. Is Spotify playing on another device? "
+                        "Still waiting...", now - self.since)
+            self.said = "still waiting"
+
+    def found(self) -> None:
+        """Spotify's stream is there."""
+        if self.since is not None and self.said:
+            log.info("Spotify stream node active now (after %.1f s).", time.monotonic() - self.since)
+        self.reset()
+
+    def reset(self) -> None:
+        """Nothing waits for the stream (any more)."""
+        self.since, self.said = None, ""
 
 
 class VolumePin:

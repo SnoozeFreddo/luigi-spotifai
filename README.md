@@ -112,6 +112,35 @@ says why.
 - After a crash in the middle of a song, its recording is saved as
   `captures/Artist - Title (incomplete).wav` (it stays a WAV: it is no whole song).
 - Tracks without a `/track/` URI (ad slots) get an `_ad_` filename prefix.
+- Every saved song gets a length check: see below.
+
+### Songs that didn't come out whole (`captures/length-check.log`)
+
+Every saved song is compared with its length on Spotify. If its file is more than 2 seconds
+shorter or longer, or if a song played without anything getting recorded, the console says so
+and a line goes into `captures/length-check.log`: when, which file, what is wrong, and the
+song's Spotify link (to play it again and get a whole recording).
+
+```
+2026-12-14 19:22:03  captures/Band - Skipped.flac  0:02.0 of 3:20.0, 3:18.0 short: only part of it played while recording (skipped?)  https://open.spotify.com/track/...
+2026-12-14 19:22:09  captures/Band - Silent.flac  2:20.3 of 2:30.0, 0:09.7 short: about 0:09.5 of what played didn't get recorded  https://open.spotify.com/track/...
+2026-12-14 19:31:40  captures/Band - Again.flac  7:30.0 of 3:45.0, 3:45.0 too long (repeated or rewound?)  https://open.spotify.com/track/...
+2026-12-14 19:40:12  Band - Lost (not saved)  nothing got recorded, though it played for 3:12.0 (Spotify's audio never came?)  https://open.spotify.com/track/...
+```
+
+What the reasons mean (the recorder runs while a song plays, so how long it ran tells them apart):
+
+- **only part of it played while recording**: the file has everything that played, but not
+  the whole song: it was skipped or sought forward, it was already playing when the program
+  started, or the program was stopped near its end. Not a recording problem.
+- **... of what played didn't get recorded**: the song played, but audio got lost, for
+  example because Spotify's stream came late (see "Spotify stream node ..." below) or the
+  recorder stopped.
+- **too long**: the song played twice in one go (repeat one) or was rewound.
+- **nothing got recorded**: Spotify said it played, but its audio never came, for example
+  because it played on another device.
+
+Files are kept either way. Ads aren't checked.
 
 ### Bit-perfect recordings
 
@@ -229,7 +258,8 @@ needed when capturing with `--force-volume`.
    that file.
 5. When a song is over, a helper process (`python -m spotify_capture --flac-job`) makes the
    FLAC (`flac`): tags, cover, all artists from the Web API (`spotify_api`). The WAV is
-   deleted once the FLAC is safely written.
+   deleted once the FLAC is safely written. Then the FLAC's length (from its STREAMINFO
+   block) is compared with the song's (`lengths`).
 6. On exit (Ctrl+C/SIGTERM/terminal closed) the song playing is deleted unless it got
    recorded to the end; volume and routing are restored; the last FLAC files are finished.
 
@@ -250,6 +280,7 @@ spotify-capture/
 │   ├── wav.py                #   WAV headers: real length, repair, join
 │   ├── files.py              #   safe file operations
 │   ├── flac.py               #   FLAC files with tags and cover (helper process)
+│   ├── lengths.py            #   the length check: songs that didn't come out whole
 │   ├── spotify_api.py        #   Web API lookups (all artists)
 │   └── config.py             #   config.toml and credentials.toml
 ├── tests/                    # unit tests
@@ -277,6 +308,15 @@ project.
 
 ## Troubleshooting
 
+- **"Spotify stream node not active yet, waiting..."** — Spotify says a song plays, but its
+  audio stream isn't there yet. The recorder already runs and is connected the moment it
+  appears, usually a fraction of a second later: "Spotify stream node active now (after 0.4 s)".
+- **"Spotify stream node still not active after 10 s"** — Spotify plays somewhere else (another
+  device picked in Spotify Connect), or its audio is stuck. Nothing gets recorded meanwhile;
+  the program keeps waiting and says when the stream is there. If the song comes out short,
+  the length check notes it.
+- **"Length check: ..."** — a saved song is shorter or longer than on Spotify; see "Songs that
+  didn't come out whole".
 - **"Waiting for Spotify..."** — the Spotify app isn't running or MPRIS isn't reachable.
   With the snap version under a restrictive AppArmor profile, D-Bus introspection from
   unusual parents can be blocked; start the script from a normal terminal session.

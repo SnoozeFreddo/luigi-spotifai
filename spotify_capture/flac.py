@@ -4,6 +4,7 @@ The work is done by a helper process (this program with --flac-job), one song af
 other, so recording never waits for ffmpeg, the cover download or the Web API. Each song's
 job is a file ('Artist - Title.wav.job' next to its WAV): whatever a crash interrupts is
 finished on the next start. The WAV is deleted only once the FLAC is safely on the disk.
+Then the FLAC gets the length check (see lengths), under the name it got.
 """
 
 import fcntl
@@ -15,6 +16,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
+from spotify_capture import lengths
 from spotify_capture.config import Config, ConfigError, load_config
 from spotify_capture.files import publish, shown
 from spotify_capture.recording import Recording
@@ -58,15 +60,24 @@ class FlacQueue:
             return
         if not self.config.ffmpeg:
             log.info("Saved: %s (ffmpeg is missing, so no FLAC)", shown(wav_file))
+            self._check(wav_file, song)
             return
         job = wav_file.with_name(f"{wav_file.name}.job")
         try:
-            _write_job(job, {"wav": str(wav_file), "out": str(self.config.output_dir), "track": song.track.to_dict()})
+            _write_job(job, {"wav": str(wav_file), "out": str(self.config.output_dir), "track": song.track.to_dict(),
+                             "ran": round(song.ran, 2)})
         except Exception as e:  # noqa: BLE001 - e.g. the disk is full: the WAV is safe anyway
             log.warning("Saved: %s (no FLAC: %s: %s)", shown(wav_file), type(e).__name__, e)
+            self._check(wav_file, song)
             return
         self.jobs.append(job)
         self.poll()
+
+    def _check(self, wav_file: Path, song: Recording) -> None:
+        """The length check of a song that stays a WAV."""
+        lost = lengths.check(wav_file, lengths.seconds_of(wav_file), song.track, song.ran, self.config.captures_dir)
+        if lost:
+            log.warning("%s", lost)
 
     def poll(self) -> None:
         """Pass on what a finished helper says, and start the next one."""
@@ -158,8 +169,8 @@ def finish_leftovers(config: Config) -> None:
             message = run_job(job, config, wait=False)[1]
         except Exception as e:  # noqa: BLE001 - the job file stays for the next start
             message = f"Could not make a FLAC of {job.name.removesuffix('.wav.job')} ({type(e).__name__}: {e})."
-        if message:
-            log.info("%s", message)
+        for line in message.splitlines():
+            log.info("%s", line)
 
 
 def fetch_cover(url: str, folder: Path) -> Path | None:
@@ -195,6 +206,7 @@ def _convert(job: Path, data: bytes, config: Config) -> tuple[int, str]:
         return 1, f"ffmpeg is missing, so {shown(wav_file)} stays a WAV."
     if not out_dir.is_dir():
         out_dir = config.output_dir  # the folder is gone (a drive unplugged?): use the configured one
+    recorded = lengths.seconds_of(wav_file)
     track, api_note = _with_all_artists(track, config)
     cover = fetch_cover(track.art_url, wav_file.parent)
     temp = out_dir / f".{track.file_name}.{os.getpid()}.flac.tmp"
@@ -215,7 +227,10 @@ def _convert(job: Path, data: bytes, config: Config) -> tuple[int, str]:
         out = publish(temp, out_dir, track.file_name, ".flac")
         wav_file.unlink(missing_ok=True)
         job.unlink(missing_ok=True)
-        return 0, f"Saved: {shown(out)}{'' if used else '  (without cover)'}{api_note}"
+        message = f"Saved: {shown(out)}{'' if used else '  (without cover)'}{api_note}"
+        # the FLAC's own length; the WAV's if the FLAC doesn't say (the same audio)
+        lost = lengths.check(out, lengths.seconds_of(out) or recorded, track, content.get("ran"), config.captures_dir)
+        return 0, f"{message}\n{lost}" if lost else message
     finally:
         temp.unlink(missing_ok=True)
         if cover:

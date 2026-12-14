@@ -12,7 +12,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from spotify_capture import pipewire, wav
+from spotify_capture import lengths, pipewire, wav
 from spotify_capture.files import new_part, publish, shown
 from spotify_capture.track import TrackInfo
 
@@ -35,6 +35,8 @@ class Recording:
         self.parts: list[Path] = []    # recorded but not saved yet (several after a pause)
         self.held = False              # paused before MIN_SECONDS: the parts wait for the rest
         self.file: Path | None = None  # the saved WAV of a paused song
+        self.ran = 0.0                 # seconds pw-record ran for this song, all parts: it played meanwhile
+        self.ran_since = 0.0           # when the running pw-record was started
 
     @property
     def complete(self) -> bool:
@@ -54,6 +56,7 @@ class Recording:
         self.held = False
         self.parts.append(new_part(self.folder, self.name))
         self.proc = pipewire.record(self.parts[-1], self.target, self.rate)
+        self.ran_since = time.monotonic()
 
     def stop(self) -> None:
         """Stop pw-record; it finishes its file on SIGINT."""
@@ -66,6 +69,7 @@ class Recording:
             self.proc.kill()
             self.proc.wait()
         self.proc = None
+        self.ran += time.monotonic() - self.ran_since  # if it quit on its own, the song played on without it
 
     def rename(self, track: TrackInfo) -> None:
         """Title or artist arrived late: rename the parts (pw-record doesn't mind)."""
@@ -123,8 +127,8 @@ class Recording:
 
 
 def save_reported(song: Recording, *, over: bool = True) -> Path | None:
-    """save(), and say so in the log if nothing came of it. Whatever fails, the .part files
-    stay for the next start."""
+    """save(), and say so in the log if nothing came of it: in length-check.log too if the song
+    played for a while. Whatever fails, the .part files stay for the next start."""
     try:
         out = song.save(over=over)
     except Exception as e:  # noqa: BLE001 - nothing is lost: the parts stay for the next start
@@ -132,7 +136,11 @@ def save_reported(song: Recording, *, over: bool = True) -> Path | None:
                   "will be saved on the next start.", song.name, type(e).__name__, e, song.folder.name)
         return None
     if out is None and not song.held:
-        log.info("Not saved, under %.0f second long: %s", MIN_SECONDS, song.name)
+        lost = lengths.check_unsaved(song.name, song.track, song.ran, song.folder, under=MIN_SECONDS)
+        if lost:
+            log.warning("%s", lost)
+        else:
+            log.info("Not saved, under %.0f second long: %s", MIN_SECONDS, song.name)
     return out
 
 

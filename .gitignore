@@ -5,6 +5,7 @@ captures/*.wav.part*
 captures/*.wav.join
 captures/*.flac
 captures/*.job
+captures/*.log
 captures/.*
 credentials.toml
 __pycache__/
