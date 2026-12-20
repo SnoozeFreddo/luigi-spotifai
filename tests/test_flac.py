@@ -11,7 +11,6 @@ from unittest import mock
 
 from spotify_capture import lengths, spotify_api
 from spotify_capture.config import PROJECT_DIR, Config, Credentials
-from spotify_capture.files import shown
 from spotify_capture.flac import run_job
 from spotify_capture.track import TrackInfo
 from tests.fake_web import FakeWeb
@@ -45,9 +44,9 @@ class RunJobTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def job(self, track: TrackInfo, **more: object) -> Path:
+    def job(self, track: TrackInfo) -> Path:
         job = self.captures / f"{self.wav.name}.job"
-        job.write_text(json.dumps({"wav": str(self.wav), "out": str(self.out), "track": track.to_dict(), **more}))
+        job.write_text(json.dumps({"wav": str(self.wav), "out": str(self.out), "track": track.to_dict()}))
         return job
 
     def decode(self, path: Path) -> bytes:
@@ -109,35 +108,30 @@ class RunJobTest(unittest.TestCase):
         self.assertTrue(self.wav.exists() and job.exists(), "the next start tries again")
         self.assertEqual(list(self.out.iterdir()), [])
 
-    def test_length_check_of_a_whole_song(self) -> None:
-        code, message = run_job(self.job(replace(SONG, length=2.0), ran=2.1), self.config)
+    def test_as_long_as_the_song(self) -> None:
+        code, message = run_job(self.job(replace(SONG, length=2.0)), self.config)
         flac = self.out / "Band - Song.flac"
         self.assertEqual((code, message), (0, f"Saved: {flac}  (without cover)"))
         self.assertEqual(lengths.seconds_of(flac), 2.0, "the FLAC's STREAMINFO says how long it is")
         self.assertFalse((self.captures / lengths.LOG_NAME).exists())
 
-    def test_length_check_of_a_skipped_song(self) -> None:
+    def test_longer_than_the_song(self) -> None:
         """Noted under the name the FLAC got: with all artists from the Web API, and a number if
         that name was taken."""
+        self.wav.unlink()
+        run(str(FFMPEG), "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "anoisesrc=d=5:r=44100:a=0.5",
+            "-ac", "2", "-c:a", "pcm_s24le", str(self.wav))
         (self.out / "Natasa Theodoridou, Nikos Halkousis - Song.flac").write_bytes(b"an older one")
         routes = {"/token": TOKEN, f"/v1/tracks/{SONG_ID}": (200, json.dumps(ANSWER).encode())}
         with FakeWeb(routes) as web, mock.patch.object(spotify_api, "TOKEN_URL", f"{web.url}/token"), \
                 mock.patch.object(spotify_api, "API_URL", f"{web.url}/v1"):
             config = replace(self.config, credentials=Credentials("id", "secret"))
-            code, message = run_job(self.job(replace(SONG, length=200.0), ran=2.3), config)
+            code, message = run_job(self.job(replace(SONG, length=2.0)), config)
         flac = self.out / "Natasa Theodoridou, Nikos Halkousis - Song (2).flac"
-        log = self.captures / lengths.LOG_NAME
-        what = "0:02.0 of 3:20.0, 3:18.0 short: only part of it played while recording (skipped?)"
-        self.assertEqual((code, message), (0, f"Saved: {flac}  (without cover)\nLength check: {what}. Noted in {shown(log)}."))
-        lines = log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual([line.split("  ", 1)[1] for line in lines], [f"{flac}  {what}  {SONG.url}"])
-
-    def test_length_check_of_an_older_job(self) -> None:
-        """A job file from before the length check: no "ran" in it, so no reason given."""
-        code, message = run_job(self.job(replace(SONG, length=200.0)), self.config)
-        self.assertEqual(code, 0)
-        self.assertTrue(message.endswith("\nLength check: 0:02.0 of 3:20.0, 3:18.0 short. Noted in "
-                                         f"{shown(self.captures / lengths.LOG_NAME)}."), message)
+        what = f"{flac}  0:05 of 0:02"
+        self.assertEqual((code, message), (0, f"Saved: {flac}  (without cover)\nToo long: {what}"))
+        lines = (self.captures / lengths.LOG_NAME).read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line.split("  ", 1)[1] for line in lines], [what])
 
     def test_job_finished_by_someone_else(self) -> None:
         job = self.job(SONG)

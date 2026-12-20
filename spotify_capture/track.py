@@ -85,7 +85,7 @@ class TrackInfo:
     @property
     def file_name(self) -> str:
         """'Artist - Title', safe for a file name and at most 222 bytes long. That leaves room
-        for ' (incomplete) (99).wav.part99' within the 255 bytes Linux allows."""
+        for ' (99).wav.part99-86400000ms' within the 255 bytes Linux allows."""
         artist = sanitize(self.artist, 100)
         title = sanitize(self.title, 215 - len(artist.encode()))
         return f"{'_ad_' if self.is_ad else ''}{artist} - {title}"

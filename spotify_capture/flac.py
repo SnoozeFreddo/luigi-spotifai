@@ -4,7 +4,8 @@ The work is done by a helper process (this program with --flac-job), one song af
 other, so recording never waits for ffmpeg, the cover download or the Web API. Each song's
 job is a file ('Artist - Title.wav.job' next to its WAV): whatever a crash interrupts is
 finished on the next start. The WAV is deleted only once the FLAC is safely on the disk.
-Then the FLAC gets the length check (see lengths), under the name it got.
+Only whole songs get here (see recording); one that came out too long is noted (see lengths),
+under the name its FLAC got.
 """
 
 import fcntl
@@ -60,24 +61,23 @@ class FlacQueue:
             return
         if not self.config.ffmpeg:
             log.info("Saved: %s (ffmpeg is missing, so no FLAC)", shown(wav_file))
-            self._check(wav_file, song)
+            self._check_length(wav_file, song)
             return
         job = wav_file.with_name(f"{wav_file.name}.job")
         try:
-            _write_job(job, {"wav": str(wav_file), "out": str(self.config.output_dir), "track": song.track.to_dict(),
-                             "ran": round(song.ran, 2)})
+            _write_job(job, {"wav": str(wav_file), "out": str(self.config.output_dir), "track": song.track.to_dict()})
         except Exception as e:  # noqa: BLE001 - e.g. the disk is full: the WAV is safe anyway
             log.warning("Saved: %s (no FLAC: %s: %s)", shown(wav_file), type(e).__name__, e)
-            self._check(wav_file, song)
+            self._check_length(wav_file, song)
             return
         self.jobs.append(job)
         self.poll()
 
-    def _check(self, wav_file: Path, song: Recording) -> None:
-        """The length check of a song that stays a WAV."""
-        lost = lengths.check(wav_file, lengths.seconds_of(wav_file), song.track, song.ran, self.config.captures_dir)
-        if lost:
-            log.warning("%s", lost)
+    def _check_length(self, wav_file: Path, song: Recording) -> None:
+        """For a song that stays a WAV: the FLAC helper does this for the others."""
+        too_long = lengths.too_long(wav_file, lengths.seconds_of(wav_file), song.track, self.config.captures_dir)
+        if too_long:
+            log.info("Too long: %s", too_long)
 
     def poll(self) -> None:
         """Pass on what a finished helper says, and start the next one."""
@@ -229,8 +229,8 @@ def _convert(job: Path, data: bytes, config: Config) -> tuple[int, str]:
         job.unlink(missing_ok=True)
         message = f"Saved: {shown(out)}{'' if used else '  (without cover)'}{api_note}"
         # the FLAC's own length; the WAV's if the FLAC doesn't say (the same audio)
-        lost = lengths.check(out, lengths.seconds_of(out) or recorded, track, content.get("ran"), config.captures_dir)
-        return 0, f"{message}\n{lost}" if lost else message
+        too_long = lengths.too_long(out, lengths.seconds_of(out) or recorded, track, config.captures_dir)
+        return 0, f"{message}\nToo long: {too_long}" if too_long else message
     finally:
         temp.unlink(missing_ok=True)
         if cover:

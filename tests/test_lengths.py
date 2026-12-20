@@ -1,7 +1,7 @@
-"""The length check (is a saved song as long as the song?), the recorder's running time it uses,
-and what the log says while a recorder waits for Spotify's stream."""
+"""How much of a song got recorded: how it is measured and noted, and the recorder's running time.
+Also what the log says while a recorder waits for Spotify's stream."""
 
-import logging
+import math
 import re
 import tempfile
 import unittest
@@ -10,11 +10,22 @@ from unittest import mock
 
 from spotify_capture import lengths, pipewire, recording, session
 from spotify_capture.files import shown
-from spotify_capture.lengths import check, check_unsaved, clock, problem, seconds_of
-from spotify_capture.recording import Recording, save_reported
+from spotify_capture.lengths import (
+    LONG,
+    PAUSE,
+    RUN_ON,
+    Span,
+    amount,
+    clock,
+    locate,
+    not_saved,
+    seconds_of,
+    too_long,
+)
+from spotify_capture.recording import Recording
 from spotify_capture.session import WAIT_FAST, StreamWait
 from spotify_capture.track import TrackInfo
-from tests.test_wav_and_files import write_wav
+from tests.test_wav_and_files import write_audio, write_wav
 
 SONG = TrackInfo(title="Song", artists=("Band",), length=200.0, url="https://open.spotify.com/track/abc")
 STAMP = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"
@@ -27,32 +38,22 @@ def flac_head(rate: int, samples: int) -> bytes:
     return b"fLaC" + bytes([0x80]) + (34).to_bytes(3, "big") + bytes(10) + bits.to_bytes(8, "big") + bytes(16)
 
 
-class ProblemTest(unittest.TestCase):
+class AmountTest(unittest.TestCase):
     def test_clock(self) -> None:
-        self.assertEqual([clock(s) for s in (0, 0.04, 9.95, 59.96, 225.94, 3600)],
-                         ["0:00.0", "0:00.0", "0:10.0", "1:00.0", "3:45.9", "60:00.0"])
+        self.assertEqual([clock(s) for s in (0, 0.9, 59.96, 178.7, 225.94, 3600)],
+                         ["0:00", "0:00", "0:59", "2:58", "3:45", "60:00"])
 
-    def test_as_long_as_the_song(self) -> None:
-        for recorded in (198.0, 200.0, 202.0):
-            with self.subTest(recorded=recorded):
-                self.assertEqual(problem(recorded, 200.0, recorded), "")
+    def test_amount(self) -> None:
+        self.assertEqual(amount(178.7, 355.0), "2:58 of 5:55")
+        self.assertEqual(amount(0.0, 151.2), "0:00 of 2:31")
+
+    def test_almost_all_of_it(self) -> None:
+        """Never '3:20 of 3:20' for a song that isn't whole."""
+        self.assertEqual(amount(200.24, 200.96), "3:20.2 of 3:20.9")
+        self.assertEqual(amount(199.95, 200.5), "3:19 of 3:20")
 
     def test_length_unknown(self) -> None:
-        self.assertEqual(problem(10.0, 0.0, 10.0), "")
-
-    def test_only_part_of_it_played(self) -> None:
-        self.assertEqual(problem(60.0, 200.0, 61.5),
-                         "1:00.0 of 3:20.0, 2:20.0 short: only part of it played while recording (skipped?)")
-
-    def test_audio_lost_while_it_played(self) -> None:
-        self.assertEqual(problem(150.0, 200.0, 199.0),
-                         "2:30.0 of 3:20.0, 0:50.0 short: about 0:49.0 of what played didn't get recorded")
-
-    def test_the_recorders_time_unknown(self) -> None:
-        self.assertEqual(problem(60.0, 200.0), "1:00.0 of 3:20.0, 2:20.0 short")
-
-    def test_too_long(self) -> None:
-        self.assertEqual(problem(400.0, 200.0, 400.0), "6:40.0 of 3:20.0, 3:20.0 too long (repeated or rewound?)")
+        self.assertEqual(amount(178.7, 0.0), "2:58 of ?")
 
 
 class TempDirTest(unittest.TestCase):
@@ -92,62 +93,174 @@ class SecondsOfTest(TempDirTest):
         self.assertIsNone(seconds_of(self.dir / "missing.wav"))
 
 
-class CheckTest(TempDirTest):
-    def test_a_whole_song_is_not_noted(self) -> None:
-        self.assertEqual(check(self.dir / "Band - Song.flac", 199.0, SONG, 199.5, self.dir), "")
-        self.assertFalse(self.log.exists())
+class NotSavedTest(TempDirTest):
+    """A song that isn't saved: the line for length-check.log, and what the console says."""
 
-    def test_a_short_one_is_noted(self) -> None:
-        saved = self.dir / "Band - Song.flac"
-        said = check(saved, 60.0, SONG, 60.5, self.dir)
-        what = "1:00.0 of 3:20.0, 2:20.0 short: only part of it played while recording (skipped?)"
-        self.assertEqual(said, f"Length check: {what}. Noted in {shown(self.log)}.")
-        self.assertEqual(len(self.lines()), 1)
-        self.assertRegex(self.lines()[0], f"^{STAMP}  {re.escape(f'{shown(saved)}  {what}  {SONG.url}')}$")
+    def test_noted(self) -> None:
+        for recorded, what in ((178.7, "Band - Song  2:58 of 3:20"), (0.0, "Band - Song  0:00 of 3:20")):
+            with self.subTest(recorded=recorded):
+                self.assertEqual(not_saved("Band - Song", recorded, SONG, 199.0, self.dir), what)
+                self.assertRegex(self.lines()[-1], f"^{STAMP}  {re.escape(what)}$")
+        self.assertEqual(len(self.lines()), 2)
 
-    def test_lines_are_added(self) -> None:
-        for name in ("a.flac", "b.flac"):
-            check(self.dir / name, 60.0, SONG, 60.5, self.dir)
-        self.assertEqual([line.split("  ")[1].rpartition("/")[2] for line in self.lines()], ["a.flac", "b.flac"])
+    def test_skipped_at_once(self) -> None:
+        self.assertEqual(not_saved("Band - Song", 2.0, SONG, 3.0, self.dir), "Band - Song  0:02 of 3:20")
+        self.assertFalse(self.log.exists(), "not worth a line in the log")
 
-    def test_no_link(self) -> None:
-        check(self.dir / "a.flac", 60.0, TrackInfo(title="Song", length=200.0), 60.5, self.dir)
-        self.assertTrue(self.lines()[0].endswith("(skipped?)"), self.lines())
-
-    def test_the_recorders_time_from_a_job_file(self) -> None:
-        """A job file of an older version has no "ran", or anything could be in it."""
-        for ran in (None, "60", [60], {"x": 1}):
-            with self.subTest(ran=ran):
-                self.assertEqual(check(self.dir / "a.flac", 60.0, SONG, ran, self.dir),
-                                 f"Length check: 1:00.0 of 3:20.0, 2:20.0 short. Noted in {shown(self.log)}.")
-
-    def test_not_checked(self) -> None:
-        self.assertEqual(check(self.dir / "a.flac", 60.0, TrackInfo(length=200.0, is_ad=True), 60.0, self.dir), "")
-        self.assertEqual(check(self.dir / "a.flac", None, SONG, 60.0, self.dir), "")
+    def test_ad(self) -> None:
+        ad = TrackInfo(is_ad=True, length=30.0)
+        self.assertEqual(not_saved("_ad_Band - Song", 0.0, ad, 30.0, self.dir), "_ad_Band - Song  0:00 of 0:30")
         self.assertFalse(self.log.exists())
 
     def test_the_log_cannot_be_written(self) -> None:
         self.log.mkdir()
-        said = check(self.dir / "a.flac", 60.0, SONG, 60.5, self.dir)
-        self.assertRegex(said, r"^Length check: 1:00\.0 of 3:20\.0, .*\(skipped\?\)\. \(Could not note it in .*: "
-                               r"\[Errno 21\] Is a directory")
+        said = not_saved("Band - Song", 60.0, SONG, 60.5, self.dir)
+        self.assertRegex(said, r"^Band - Song  1:00 of 3:20  \(could not note it in .*: \[Errno 21\] Is a directory")
 
 
-class NothingRecordedTest(TempDirTest):
-    def test_it_played_a_while(self) -> None:
-        said = check_unsaved("Band - Song", SONG, 35.0, self.dir, under=1.0)
-        what = "nothing got recorded, though it played for 0:35.0 (Spotify's audio never came?)"
-        self.assertEqual(said, f"Length check, Band - Song: {what}. Noted in {shown(self.log)}.")
-        self.assertRegex(self.lines()[0], f"^{STAMP}  {re.escape(f'Band - Song (not saved)  {what}  {SONG.url}')}$")
+class TooLongTest(TempDirTest):
+    """A song that is saved, but longer than it should be."""
 
-    def test_skipped_at_once(self) -> None:
-        self.assertEqual(check_unsaved("Band - Song", SONG, 3.0, self.dir, under=1.0), "")
-        self.assertEqual(check_unsaved("_ad_Band - Song", TrackInfo(is_ad=True), 35.0, self.dir, under=1.0), "")
+    def test_noted(self) -> None:
+        saved = self.dir / "Band - Song.flac"
+        what = f"{shown(saved)}  6:40 of 3:20"
+        self.assertEqual(too_long(saved, 400.0, SONG, self.dir), what)
+        self.assertEqual(len(self.lines()), 1)
+        self.assertRegex(self.lines()[0], f"^{STAMP}  {re.escape(what)}$")
+
+    def test_fine(self) -> None:
+        for seconds, track in ((200.0, SONG), (202.0, SONG), (198.0, SONG), (None, SONG),
+                               (400.0, TrackInfo(length=0.0)), (400.0, TrackInfo(length=200.0, is_ad=True))):
+            with self.subTest(seconds=seconds, track=track):
+                self.assertEqual(too_long(self.dir / "a.flac", seconds, track, self.dir), "")
         self.assertFalse(self.log.exists())
 
 
+class LocateTest(TempDirTest):
+    """Where a song is in its recording. Usually: the end of the song before, Spotify's pause, the song,
+    and what the recorder got in the moments it ran on (part of the next pause)."""
+
+    def span(self, length: float, *files: list[tuple[str, float]], upto: float = math.inf) -> Span:
+        paths = []
+        for n, pieces in enumerate(files):
+            paths.append(self.dir / f"part{n}.wav")
+            write_audio(paths[-1], *pieces)
+        return locate(paths, length, upto)
+
+    def same(self, got: Span, start: float, end: float, missing: float, heard: float) -> None:
+        for name, a, b in zip(("start", "end", "missing", "heard"), got, (start, end, missing, heard)):
+            self.assertAlmostEqual(a, b, places=3, msg=f"{name}: {got}")
+
+    def test_usual(self) -> None:
+        got = self.span(10.0, [("sound", 0.2), ("silence", PAUSE), ("sound", 10.0), ("silence", 0.3)])
+        self.same(got, 0.7, 10.7, -0.3, 10.0)
+
+    def test_the_song_begins_with_silence(self) -> None:
+        """Its own silence and the pause look the same: the length tells them apart."""
+        got = self.span(10.0, [("sound", 0.2), ("silence", PAUSE + 0.3), ("sound", 9.7), ("silence", 0.3)])
+        self.same(got, 0.7, 10.7, -0.3, 10.0)
+
+    def test_the_song_ends_with_silence(self) -> None:
+        got = self.span(10.0, [("sound", 0.2), ("silence", PAUSE), ("sound", 9.2), ("silence", 0.8 + 0.3)])
+        self.same(got, 0.7, 10.7, -0.3, 9.2)
+
+    def test_the_recording_begins_in_the_pause(self) -> None:
+        got = self.span(10.0, [("silence", 0.3), ("sound", 10.0), ("silence", 0.3)])
+        self.same(got, 0.3, 10.3, -0.3, 10.0)
+
+    def test_the_recording_begins_in_the_pause_and_the_song_with_silence(self) -> None:
+        """What is left of the pause and the song's own silence look the same: it may start anywhere in there."""
+        got = self.span(10.0, [("silence", 0.2 + 0.3), ("sound", 9.7), ("silence", 0.3)])
+        self.same(got, 0.2, 10.2, -0.3, 10.0)
+
+    def test_nothing_before_it(self) -> None:
+        """The first song, or Spotify's stream was new."""
+        got = self.span(10.0, [("sound", 10.0), ("silence", 0.3)])
+        self.same(got, 0.0, 10.0, -0.3, 10.0)
+        got = self.span(10.0, [("silence", 0.002), ("sound", 10.0), ("silence", 0.3)])
+        self.same(got, 0.002, 10.002, -0.3, 10.0)
+
+    def test_more_music_than_spotify_says(self) -> None:
+        """It isn't cut off in the middle of a sound."""
+        got = self.span(10.0, [("sound", 0.2), ("silence", PAUSE), ("sound", 10.3), ("silence", 0.05)])
+        self.same(got, 0.7, 11.0, -0.35, 10.0)
+
+    def test_gapless_playback(self) -> None:
+        """No pause: the next song began right away, so it is cut at the length."""
+        got = self.span(10.0, [("sound", 10.4)], upto=10.4)
+        self.same(got, 0.0, 10.0, -0.4, 10.0)
+
+    def test_paused_in_the_middle_of_a_sound(self) -> None:
+        """Paused or stopped, not over: nothing is cut off, it may go on (rewound a little, for one)."""
+        got = self.span(10.0, [("sound", 10.4)])
+        self.same(got, 0.0, 10.4, -0.4, 10.0)
+
+    def test_longer_than_the_song(self) -> None:
+        got = self.span(10.0, [("sound", 0.2), ("silence", PAUSE), ("sound", 10.0 + LONG + 1), ("silence", 0.3)])
+        self.same(got, 0.7, 14.0, -3.3, 10.0)
+
+    def test_the_moments_after_it_belong_to_the_next_song(self) -> None:
+        pieces = [("sound", 0.2), ("silence", PAUSE), ("sound", 10.0), ("silence", 0.4), ("sound", 3.0)]
+        got = self.span(10.0, pieces, upto=0.7 + 10.0 + RUN_ON)
+        self.same(got, 0.7, 10.7, -0.4, 10.0)
+
+    def test_in_parts(self) -> None:
+        """Paused twice: the pause is in the first part, the last sound in the last."""
+        got = self.span(10.0, [("sound", 0.2), ("silence", PAUSE), ("sound", 3.0)], [("sound", 4.0)],
+                        [("sound", 3.0), ("silence", 0.3)])
+        self.same(got, 0.7, 10.7, -0.3, 10.0)
+
+    def test_skipped(self) -> None:
+        got = self.span(10.0, [("sound", 0.2), ("silence", PAUSE), ("sound", 6.0), ("silence", 0.4)])
+        self.same(got, 0.7, 7.1, 3.6, 6.0)
+
+    def test_nothing_to_hear(self) -> None:
+        """A music video: the end of the song before, then only silence."""
+        got = self.span(160.0, [("sound", 0.1), ("silence", 8.0)])
+        self.assertEqual(got.heard, 0.0)
+        got = self.span(10.0, [("sound", 0.1), ("silence", 10.9)])
+        self.assertEqual((got.heard, got.missing <= 0), (0.0, True), "as long as the song, but silent")
+
+    def test_sound_of_the_next_song_does_not_count(self) -> None:
+        """The sound stopped half way, and the next song began without a pause while the recorder ran
+        on: as long as the song, but half of it is silence."""
+        pieces = [("sound", 0.2), ("silence", PAUSE), ("sound", 5.0), ("silence", 5.0), ("sound", 0.3)]
+        got = self.span(10.0, pieces, upto=0.7 + 10.0 + RUN_ON)
+        self.assertEqual((round(got.heard, 3), got.missing <= 0), (5.0, True))
+
+    def test_sound_after_its_end_does_not_count(self) -> None:
+        """Without knowing when the next song was announced (left by a crash, for one)."""
+        pieces = [("sound", 0.2), ("silence", PAUSE), ("sound", 5.0), ("silence", 5.0), ("sound", 0.3)]
+        self.assertAlmostEqual(self.span(10.0, pieces).heard, 5.0, places=3)
+
+    def test_nothing_heard_before_the_next_song(self) -> None:
+        """A music video: then the next song begins without a pause, while the recorder runs on."""
+        pieces = [("sound", 0.2), ("silence", PAUSE + 1.5), ("sound", 0.3)]
+        got = self.span(5.0, pieces, upto=0.2 + PAUSE + 1.5 + RUN_ON)
+        self.assertEqual(got.heard, 0.0)
+
+    def test_skipped_and_the_next_song_began_at_once(self) -> None:
+        """Its last moments, after the next song was announced, hold the start of the next song."""
+        pieces = [("sound", 0.2), ("silence", PAUSE), ("sound", 1.2), ("silence", 0.15), ("silence", 0.1), ("sound", 0.3)]
+        got = self.span(2.87, pieces, upto=0.2 + PAUSE + 1.2 + 0.15 + RUN_ON)
+        self.assertAlmostEqual(got.heard, 1.2, places=3)
+
+    def test_its_end_comes_after_the_next_song_was_announced(self) -> None:
+        """Spotify announces the next song up to 0.3 s early: what comes then without a break is its own."""
+        pieces = [("sound", 0.2), ("silence", PAUSE), ("sound", 10.0), ("silence", 0.3)]
+        got = self.span(10.0, pieces, upto=0.2 + PAUSE + 9.75 + RUN_ON)
+        self.same(got, 0.7, 10.7, -0.15, 10.0)
+
+    def test_length_unknown(self) -> None:
+        got = self.span(0.0, [("sound", 0.2), ("silence", PAUSE), ("sound", 10.0), ("silence", 0.3)])
+        self.same(got, 0.7, 11.0, -11.0 + 0.7, 10.0)
+
+    def test_no_files(self) -> None:
+        self.assertEqual(locate([self.dir / "missing.wav"], 10.0), Span(0.0, 0.0, 10.0, 0.0))
+
+
 class RecorderTimeTest(TempDirTest):
-    """How long a song's pw-record ran: what tells lost audio from a song played only in part."""
+    """How long a song's pw-record ran: so long it played, whatever got recorded."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -184,22 +297,6 @@ class RecorderTimeTest(TempDirTest):
         self.song.stop()
         self.assertEqual(self.song.ran, 12.0)
 
-    def test_nothing_recorded_though_it_played(self) -> None:
-        self.song.ran = 35.0
-        with self.assertLogs("spotify_capture.recording", logging.WARNING) as logs:
-            self.assertIsNone(save_reported(self.song))
-        said = ("Length check, Band - Song: nothing got recorded, though it played for 0:35.0 (Spotify's audio never "
-                f"came?). Noted in {shown(self.log)}.")
-        self.assertEqual(logs.output, [f"WARNING:spotify_capture.recording:{said}"])
-        self.assertEqual(len(self.lines()), 1)
-
-    def test_skipped_at_once(self) -> None:
-        self.song.ran = 0.4
-        with self.assertLogs("spotify_capture.recording", logging.INFO) as logs:
-            self.assertIsNone(save_reported(self.song))
-        self.assertEqual(logs.output, ["INFO:spotify_capture.recording:Not saved, under 1 second long: Band - Song"])
-        self.assertFalse(self.log.exists())
-
 
 class StreamWaitTest(unittest.TestCase):
     """What the log says while a song's recorder waits for Spotify's stream."""
@@ -234,7 +331,7 @@ class StreamWaitTest(unittest.TestCase):
             self.wait.found()
         self.assertEqual([line.split(":", 2)[2] for line in logs.output], [
             "Spotify stream node not active yet, waiting...",
-            "Spotify stream node still not active after 10 s. Is Spotify playing on another device? Still waiting...",
+            "Spotify stream node still not active after 10 s. Still waiting...",
             "Spotify stream node active now (after 22.3 s).",
         ])
 

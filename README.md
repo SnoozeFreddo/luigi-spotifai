@@ -15,7 +15,8 @@ Records every song from the **Spotify desktop app** on Linux as an individual fi
 automatically — no manual clicking. It watches Spotify's MPRIS metadata over D-Bus and
 taps the PipeWire stream node directly while a track plays, saving one FLAC per song
 (tagged with title, artists, album, track number and the album cover) into the folder set in
-`config.toml`. With a Spotify Web API app it also gets *all* artists of a song (see below).
+`config.toml`. Only whole songs are saved. With a Spotify Web API app it also gets *all*
+artists of a song (see below).
 
 ```
 [23:15:14] Watching Spotify. Recording target='spotify'. Ctrl+C to stop.
@@ -102,45 +103,52 @@ says why.
 - Every song is recorded from its very first moment: the recorder starts as soon as Spotify
   says a song plays, even before Spotify's audio stream is there, and is connected to the
   stream the moment it appears.
+- **Only whole songs are saved**: a song that was skipped or didn't get recorded to the end is
+  deleted. See below.
+- Each song is cut out exactly, from its first moment to its last: its file is as long as
+  Spotify says the song is (a few have a little more music, and keep it). Spotify announces
+  the next song up to 0.3 s before the song has ended, so the recorder goes on for a moment;
+  the half second of silence that Spotify plays between two songs shows where each one begins.
 - **Native sample rate** of the stream (44.1 kHz for Spotify), 24-bit (`pw-record` would
   otherwise default to 48 kHz). See below for bit-perfect copies.
-- While a song records, and while it is paused, it is a WAV in `captures/`. Once it is over,
-  a helper process makes the FLAC and deletes the WAV when the FLAC is safely written; if
-  the PC dies in between, the next start finishes it.
-- Pauses split a track into segments that are concatenated losslessly on resume;
-  pause/resume continues the same file.
-- After a crash in the middle of a song, its recording is saved as
-  `captures/Artist - Title (incomplete).wav` (it stays a WAV: it is no whole song).
+- While a song records, and while it is paused, it is in `captures/` as a `.part` file (the
+  name ends with the song's length: `Artist - Title.wav.part1-225900ms`). Once it is over and
+  whole, a helper process makes the FLAC and deletes the recording when the FLAC is safely
+  written; if the PC dies in between, the next start finishes it.
+- Pauses split a track into segments that are concatenated losslessly;
+  pause/resume continues the same recording.
+- After a crash in the middle of a song, the next start deletes what there is of it.
 - Tracks without a `/track/` URI (ad slots) get an `_ad_` filename prefix.
-- Every saved song gets a length check: see below.
 
-### Songs that didn't come out whole (`captures/length-check.log`)
+### Songs that aren't saved (`captures/length-check.log`)
 
-Every saved song is compared with its length on Spotify. If its file is more than 2 seconds
-shorter or longer, or if a song played without anything getting recorded, the console says so
-and a line goes into `captures/length-check.log`: when, which file, what is wrong, and the
-song's Spotify link (to play it again and get a whole recording).
+When a song is over, its recording is compared with the song's length on Spotify. If more than
+a quarter of a second of it is missing, it is deleted, and so is a recording that is mostly
+silence. The console says so, and a line goes into `captures/length-check.log`: when, which
+song, how much of it got recorded.
 
 ```
-2026-12-14 19:22:03  captures/Band - Skipped.flac  0:02.0 of 3:20.0, 3:18.0 short: only part of it played while recording (skipped?)  https://open.spotify.com/track/...
-2026-12-14 19:22:09  captures/Band - Silent.flac  2:20.3 of 2:30.0, 0:09.7 short: about 0:09.5 of what played didn't get recorded  https://open.spotify.com/track/...
-2026-12-14 19:31:40  captures/Band - Again.flac  7:30.0 of 3:45.0, 3:45.0 too long (repeated or rewound?)  https://open.spotify.com/track/...
-2026-12-14 19:40:12  Band - Lost (not saved)  nothing got recorded, though it played for 3:12.0 (Spotify's audio never came?)  https://open.spotify.com/track/...
+2026-12-15 13:33:51  Band - Cut Short  2:58 of 5:55
+2026-12-15 13:37:22  Band - Lost  0:00 of 3:31
 ```
 
-What the reasons mean (the recorder runs while a song plays, so how long it ran tells them apart):
+That happens to a song that was skipped or sought forward, that was already playing when the
+program started, or of which audio got lost. `0:00` means that Spotify said it played but none
+of its sound came: it played as a music video (see the settings below), or on another device.
+Songs skipped within 3 seconds are deleted too, but not listed.
 
-- **only part of it played while recording**: the file has everything that played, but not
-  the whole song: it was skipped or sought forward, it was already playing when the program
-  started, or the program was stopped near its end. Not a recording problem.
-- **... of what played didn't get recorded**: the song played, but audio got lost, for
-  example because Spotify's stream came late (see "Spotify stream node ..." below) or the
-  recorder stopped.
-- **too long**: the song played twice in one go (repeat one) or was rewound.
-- **nothing got recorded**: Spotify said it played, but its audio never came, for example
-  because it played on another device.
+Why a quarter of a second and not zero: when a paused song goes on, a few hundredths of a
+second get lost, and a few songs are a little shorter than Spotify says: of 1,015 whole songs
+recorded before, one was 0.2 s short.
 
-Files are kept either way. Ads aren't checked.
+A song more than 2 seconds *longer* than on Spotify (it played twice in one go with repeat one,
+or was rewound) is saved, and listed with its file:
+
+```
+2026-12-15 19:31:40  captures/Band - Again.flac  7:30 of 3:45
+```
+
+Ads, and songs whose length Spotify doesn't tell, are saved without this check.
 
 ### Bit-perfect recordings
 
@@ -168,8 +176,14 @@ interrupts it for a moment: a receiver on an S/PDIF output may mute briefly whil
 
 ### Spotify settings for clean recordings
 
+- **Music videos** off (in the settings, under **Videos and Canvas**): a song that plays as a
+  music video can't be recorded, as its sound doesn't come through Spotify's normal audio
+  stream. The console then says "No sound comes from Spotify for this song".
+- **Gapless playback** off: then the half second of silence between two songs shows exactly
+  where each one begins. With it on, songs are cut by their length alone.
 - **Normalize volume** off: otherwise Spotify changes each song's loudness.
-- **Crossfade** 0 s and **Automix** off: otherwise song ends land in the next song's file.
+- **Crossfade** 0 s and **Automix** off: otherwise song ends land in the next song's file, and
+  songs that come out short because of that aren't saved.
 - Streaming quality as high as your account allows, and **Auto adjust quality** off.
 - Spotify's own volume (in the app or its slider in GNOME's sound settings) at 100%, or
   use `--force-volume`. The system volume doesn't affect the recording.
@@ -245,21 +259,23 @@ needed when capturing with `--force-volume`.
 ## How it works (internals)
 
 1. `cli` reads the settings, makes sure only one copy runs, asks which output to play
-   through (`--reroute`), saves what a crash left behind, and connects to Spotify over D-Bus
-   (`mpris`).
+   through (`--reroute`), cleans up what a crash left behind, and connects to Spotify over
+   D-Bus (`mpris`).
 2. `session` reads Spotify's `Metadata` and `PlaybackStatus` once per second, and right away
    when Spotify signals a change.
 3. When a song starts, it records it with
    `pw-record --format s24 --rate <native> --target spotify` into
-   `captures/Artist - Title.wav.part1` (`recording`) right away: `pw-record` waits for
+   `captures/Artist - Title.wav.part1-225900ms` (`recording`) right away: `pw-record` waits for
    Spotify's stream if it isn't there yet. Until the stream is there it is looked for every
    10 ms with `pw-dump` (`pipewire`); then its volume is pinned and/or it is routed.
-4. On a pause the parts become `Artist - Title.wav`; when the song goes on, it goes on in
-   that file.
-5. When a song is over, a helper process (`python -m spotify_capture --flac-job`) makes the
-   FLAC (`flac`): tags, cover, all artists from the Web API (`spotify_api`). The WAV is
-   deleted once the FLAC is safely written. Then the FLAC's length (from its STREAMINFO
-   block) is compared with the song's (`lengths`).
+4. After a pause the song goes on in another part. When the next song is announced, the
+   recorder goes on for 0.4 s more: the end of the song is still to come. Then the song is
+   found in its parts (`lengths`): it starts half a second after the last sound of the song
+   before, where Spotify's length says. It is cut out into `Artist - Title.wav`, or the parts
+   are deleted if it isn't whole.
+5. A helper process (`python -m spotify_capture --flac-job`) makes the FLAC (`flac`): tags,
+   cover, all artists from the Web API (`spotify_api`). The WAV is deleted once the FLAC is
+   safely written.
 6. On exit (Ctrl+C/SIGTERM/terminal closed) the song playing is deleted unless it got
    recorded to the end; volume and routing are restored; the last FLAC files are finished.
 
@@ -274,13 +290,13 @@ spotify-capture/
 │   ├── session.py            #   the decisions: a song starts, pauses, ends, is cut off
 │   ├── mpris.py              #   Spotify over D-Bus
 │   ├── track.py              #   a song's info, and its file name
-│   ├── recording.py          #   one song on the disk: WAV parts, pw-record, saving
+│   ├── recording.py          #   one song on the disk: WAV parts, pw-record, saving it if it is whole
 │   ├── pipewire.py           #   PipeWire tools: Spotify's stream, volume, routing, pw-record
 │   ├── outputs.py            #   --reroute: the PC's outputs, switching a sound card over and back
 │   ├── wav.py                #   WAV headers: real length, repair, join
 │   ├── files.py              #   safe file operations
 │   ├── flac.py               #   FLAC files with tags and cover (helper process)
-│   ├── lengths.py            #   the length check: songs that didn't come out whole
+│   ├── lengths.py            #   how much of a song got recorded: the list of those not saved
 │   ├── spotify_api.py        #   Web API lookups (all artists)
 │   └── config.py             #   config.toml and credentials.toml
 ├── tests/                    # unit tests
@@ -312,11 +328,16 @@ project.
   audio stream isn't there yet. The recorder already runs and is connected the moment it
   appears, usually a fraction of a second later: "Spotify stream node active now (after 0.4 s)".
 - **"Spotify stream node still not active after 10 s"** — Spotify plays somewhere else (another
-  device picked in Spotify Connect), or its audio is stuck. Nothing gets recorded meanwhile;
-  the program keeps waiting and says when the stream is there. If the song comes out short,
-  the length check notes it.
-- **"Length check: ..."** — a saved song is shorter or longer than on Spotify; see "Songs that
-  didn't come out whole".
+  device picked in Spotify Connect), plays a music video, or its audio is stuck. Nothing gets
+  recorded meanwhile; the program keeps waiting and says when the stream is there. The song
+  isn't saved then.
+- **"No sound comes from Spotify for this song"** — the song plays, but nothing comes through
+  Spotify's audio stream: it plays as a music video (turn those off in Spotify's settings,
+  under Videos and Canvas), it plays on another device, or Spotify's own volume is at 0. The
+  song isn't saved.
+- **"Not saved: Artist - Title  2:58 of 5:55"** — only that much of the song got recorded; see
+  "Songs that aren't saved".
+- **"Too long: ..."** — a saved song is longer than on Spotify; see the same section.
 - **"Waiting for Spotify..."** — the Spotify app isn't running or MPRIS isn't reachable.
   With the snap version under a restrictive AppArmor profile, D-Bus introspection from
   unusual parents can be blocked; start the script from a normal terminal session.

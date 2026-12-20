@@ -12,7 +12,7 @@ How the modules fit together:
     wav          reading and repairing WAV headers, joining parts
     files        safe file operations: part files, finished files, paths in the log
     flac         turning finished songs into tagged FLAC files, in a helper process
-    lengths      the length check: is a saved song as long as the song? (captures/length-check.log)
+    lengths      how much of a song got recorded, and the list of those not saved (captures/length-check.log)
     spotify_api  the Spotify Web API, for all artists (the app reports only the first)
     config       config.toml and credentials.toml
 """

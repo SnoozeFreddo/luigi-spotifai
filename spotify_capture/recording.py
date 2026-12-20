@@ -1,24 +1,26 @@
 """One song on the disk while it plays: its WAV parts and the pw-record writing the last one.
 
-Only what is being recorded right now is a '.part' file ('Artist - Title.wav.part1'). When
-the song is paused or over, save() turns the parts into one WAV ('Artist - Title.wav'). The
-name is in the file name from the first second, so after a crash recover() can still save
-what was recorded, as 'Artist - Title (incomplete).wav'.
+Only whole songs are saved. Until all of a song is there, it is a '.part' file ('Artist -
+Title.wav.part1-225900ms': the song is 225.9 s long), or several after a pause. When the song is over,
+save() cuts it out of the parts, from its first to its last moment, into one WAV ('Artist -
+Title.wav') if they hold the whole song, and deletes them if not. What a crash leaves behind is
+judged by the same rule at the next start (recover()): the song that was cut off by it is deleted.
 """
 
 import logging
+import math
 import signal
 import subprocess
 import time
 from pathlib import Path
 
 from spotify_capture import lengths, pipewire, wav
-from spotify_capture.files import new_part, publish, shown
+from spotify_capture.files import leftover_parts, new_part, publish, shown
 from spotify_capture.track import TrackInfo
 
 log = logging.getLogger(__name__)
 
-MIN_SECONDS = 1.0  # shorter recordings are leftovers of skipping through songs
+MIN_SECONDS = 1.0  # with less than that to hear it is no song, whatever Spotify says about its length
 
 
 class Recording:
@@ -33,10 +35,13 @@ class Recording:
         self.rate: int | None = None   # all parts are recorded at one rate, so they can be joined
         self.proc: subprocess.Popen[bytes] | None = None  # the running pw-record
         self.parts: list[Path] = []    # recorded but not saved yet (several after a pause)
-        self.held = False              # paused before MIN_SECONDS: the parts wait for the rest
-        self.file: Path | None = None  # the saved WAV of a paused song
+        self.held = False              # paused before its end: the parts wait for the rest
+        self.cut_off = False           # by a crash or by stopping: it won't go on
+        self.file: Path | None = None  # the saved WAV
+        self.upto = math.inf           # so many seconds of the recording are this song's, see run_on()
         self.ran = 0.0                 # seconds pw-record ran for this song, all parts: it played meanwhile
         self.ran_since = 0.0           # when the running pw-record was started
+        self.listened = False          # whether the session checked that there is something to hear
 
     @property
     def complete(self) -> bool:
@@ -51,10 +56,10 @@ class Recording:
         self.stop()  # only has something to do if pw-record quit on its own
         self.rate = self.rate or rate
         if self.file and self.file.exists():
-            self.parts.insert(0, self.file.rename(new_part(self.folder, self.name)))
+            self.parts.insert(0, self.file.rename(self._new_part()))
         self.file = None
         self.held = False
-        self.parts.append(new_part(self.folder, self.name))
+        self.parts.append(self._new_part())
         self.proc = pipewire.record(self.parts[-1], self.target, self.rate)
         self.ran_since = time.monotonic()
 
@@ -74,48 +79,52 @@ class Recording:
     def rename(self, track: TrackInfo) -> None:
         """Title or artist arrived late: rename the parts (pw-record doesn't mind)."""
         self.track, self.name = track, track.file_name
-        self.parts = [part.rename(new_part(self.folder, self.name)) for part in self.parts]
+        self.parts = [part.rename(self._new_part()) for part in self.parts]
 
-    def seconds(self) -> float:
-        """How much of the song is on the disk."""
-        files = self.parts or ([self.file] if self.file else [])
-        infos = [wav.read_info(path) for path in files if path.exists()]
-        return sum(info.seconds for info in infos if info)
+    def run_on(self) -> None:
+        """The next song was announced. This one's last moments are still to come: what gets
+        recorded in the next RUN_ON seconds is still its own, but nothing after that."""
+        infos = [wav.read_info(part) for part in self.parts if part.exists()]
+        self.upto = sum(info.seconds for info in infos if info) + lengths.RUN_ON
 
-    def save(self, *, over: bool = True) -> Path | None:
-        """Turn the recorded parts into one WAV and return it; None if nothing is worth keeping.
-        While the song is only paused (over=False), a recording under MIN_SECONDS is left as
-        it is, for when the song goes on. A power cut can come at any point: the parts only go
-        away once the finished file is on the disk."""
+    def span(self) -> lengths.Span:
+        """Where the song is in what is on the disk."""
+        return lengths.locate(self.parts or ([self.file] if self.file else []), self.track.length, self.upto)
+
+    def whole(self, span: lengths.Span) -> bool:
+        """Whether all of the song is on the disk: nothing else gets saved. Where that can't be
+        told (Spotify didn't say how long the song is, or it is an ad), it is taken for whole,
+        unless it was cut off. A recording that is mostly silence is no song."""
+        if span.heard < MIN_SECONDS:
+            return False
+        if self.track.is_ad or self.track.length <= 0:
+            return not self.cut_off
+        return span.missing <= lengths.SHORT and span.heard >= self.track.length * lengths.MOSTLY
+
+    def save(self, span: lengths.Span, *, over: bool = True) -> Path | None:
+        """Cut the song out of the recorded parts, as `span` says, and return the WAV, if it is
+        whole. If not, return None and delete the parts; but while the song is only paused
+        (over=False), they are left as they are, for when it goes on. A power cut can come at any
+        point: the parts of a whole song only go away once the finished file is on the disk."""
         self.stop()
-        parts, self.parts = self.parts, []
-        infos = {part: wav.read_info(part) for part in parts if part.exists()}
-        seconds = sum(info.seconds for info in infos.values() if info)
-        self.held = seconds < MIN_SECONDS and not over
+        whole = self.whole(span)
+        self.held = not (whole or over)
         if self.held:
-            self.parts = list(infos)
             return None
-        if seconds < MIN_SECONDS:
-            for part, info in infos.items():
-                if info or part.stat().st_size == 0:
-                    part.unlink()
+        if not whole:
+            self.discard()
             return None
-        good = {part: info for part, info in infos.items() if info and info.audio}
-        for part in good:
-            wav.repair(part)
-        done = list(good)
-        if len(good) > 1:
-            joined = self.folder / f"{self.name}.wav.join"
-            try:
-                wav.join(good, joined)
-                done = [joined]
-            except OSError as e:  # e.g. the disk is full
-                log.warning("Can't join the parts of %s (%s); saving them one by one.", self.name, e)
-                joined.unlink(missing_ok=True)
-        for path in done:
-            self.file = publish(path, self.folder, self.name, ".wav")
-        for part in infos:
-            part.unlink(missing_ok=True)  # joined or empty; a published part is gone already
+        parts, self.parts = self.parts, []
+        infos = {part: info for part in parts if part.exists() and (info := wav.read_info(part))}
+        joined = self.folder / f"{self.name}.wav.join"
+        try:
+            wav.join(infos, joined, span.start, span.end)
+        except OSError:  # e.g. the disk is full
+            joined.unlink(missing_ok=True)
+            raise
+        self.file = publish(joined, self.folder, self.name, ".wav")
+        for part in parts:
+            part.unlink(missing_ok=True)
         return self.file
 
     def discard(self) -> None:
@@ -125,41 +134,39 @@ class Recording:
             path.unlink(missing_ok=True)
         self.parts, self.file, self.held = [], None, False
 
+    def _new_part(self) -> Path:
+        return new_part(self.folder, self.name, self.track.length)
+
 
 def save_reported(song: Recording, *, over: bool = True) -> Path | None:
-    """save(), and say so in the log if nothing came of it: in length-check.log too if the song
-    played for a while. Whatever fails, the .part files stay for the next start."""
+    """save(), and say so if the song is over and wasn't saved, as it isn't whole: on the console,
+    and in length-check.log unless it was skipped at once. If saving a whole song fails, its .part
+    files stay for the next start."""
     try:
-        out = song.save(over=over)
+        song.stop()
+        span = song.span()
+        out = song.save(span, over=over)
     except Exception as e:  # noqa: BLE001 - nothing is lost: the parts stay for the next start
-        log.error("Could not save %s (%s: %s). What was recorded is still in %s/ as .part files and "
-                  "will be saved on the next start.", song.name, type(e).__name__, e, song.folder.name)
+        log.error("Could not save %s (%s: %s). What was recorded is still in %s/ as .part files; "
+                  "the next start tries again.", song.name, type(e).__name__, e, song.folder.name)
         return None
     if out is None and not song.held:
-        lost = lengths.check_unsaved(song.name, song.track, song.ran, song.folder, under=MIN_SECONDS)
-        if lost:
-            log.warning("%s", lost)
-        else:
-            log.info("Not saved, under %.0f second long: %s", MIN_SECONDS, song.name)
+        played = max(song.ran, span.heard)
+        log.info("Not saved: %s", lengths.not_saved(song.name, span.heard, song.track, played, song.folder))
     return out
 
 
 def recover(folder: Path) -> None:
-    """Save the songs a crash or power cut left unfinished; their names are in the file names.
-    They stay WAV files in the captures folder: they are no whole songs."""
+    """Clean up after a crash or power cut: the song it cut off is deleted. A song that was all
+    there but not saved yet is saved now (it stays a WAV: its tags are not known any more)."""
     for leftover in folder.glob("*.wav.join"):
         leftover.unlink()  # its parts are still there
-    cut_off: dict[str, list[tuple[int, Path]]] = {}
-    for part in folder.glob("*.wav.part*"):
-        name, _, number = part.name.rpartition(".wav.part")
-        if number.isdecimal():
-            cut_off.setdefault(name, []).append((int(number), part))
-    if cut_off:
-        log.info("Last time the recording was cut off. Saving what is there:")
-    for name, parts in sorted(cut_off.items()):
-        song = Recording(TrackInfo(), folder, target="")
-        song.name = f"{name} (incomplete)"
-        song.parts = [part for _, part in sorted(parts)]
+    songs = leftover_parts(folder)
+    if songs:
+        log.info("Last time the recording was cut off:")
+    for (name, length), parts in songs.items():
+        song = Recording(TrackInfo(length=length), folder, target="")
+        song.name, song.parts, song.cut_off = name, parts, True
         out = save_reported(song)
         if out:
             log.info("Saved: %s", shown(out))

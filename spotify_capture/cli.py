@@ -32,9 +32,11 @@ environment:
   SPOTIFY_CAPTURE_TARGET=name    record another PipeWire node (default: spotify)
   SPOTIFY_CAPTURE_REROUTE=1      same as --reroute
 
+Only whole songs are saved. Songs that were skipped or didn't get recorded to the end are
+deleted; captures/length-check.log lists them.
+
 Stop with Ctrl+C. The song playing at that moment is cut off, so it is deleted, unless it got
-recorded to the end. If the PC dies, the next start saves what was recorded as
-"captures/Artist - Title (incomplete).wav".
+recorded to the end.
 """
 
 

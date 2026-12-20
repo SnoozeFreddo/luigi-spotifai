@@ -75,7 +75,7 @@ class FileNameTest(unittest.TestCase):
     def test_long_names_fit_in_255_bytes(self) -> None:
         name = TrackInfo(title="東京事変" * 40, artists=("Кино" * 40, "B")).file_name
         self.assertLessEqual(len(name.encode()), 222)
-        self.assertLessEqual(len(f"{name} (incomplete) (99).wav.part99".encode()), 255)
+        self.assertLessEqual(len(f"{name} (99).wav.part99-86400000ms".encode()), 255)
 
 
 if __name__ == "__main__":
